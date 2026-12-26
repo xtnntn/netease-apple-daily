@@ -2,7 +2,7 @@
 """
 每日：网易云日推 → 匹配 Apple Music 曲库 → 在 Apple Music 资料库新建「日期」播放列表并加歌
 
-不写本地文件；操作对象是账号云端资料库（api.music.apple.com）。
+同步清单保存在本地；可选的历史歌单清理使用 Apple Music 网页接口。
 """
 from __future__ import annotations
 
@@ -1041,9 +1041,10 @@ def main() -> int:
                 "href": (existing.get("attributes") or {}).get("url"),
             },
         }
-        (DATA_DIR / f"manifest-{TODAY}.json").write_text(
-            json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        # Preserve the original ownership and track record on a same-day rerun.
+        existing_manifest = DATA_DIR / f"manifest-{TODAY}.json"
+        if not existing_manifest.exists():
+            existing_manifest.write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
         return 0
 
     matcher = AIMatcher.from_env(ROOT)
@@ -1085,6 +1086,10 @@ def main() -> int:
         f"在{where}创建播放列表「{playlist_name}」…"
     )
     desc = f"{PLAYLIST_DESCRIPTION} | {TODAY} | {len(unique_ids)} 首"
+    keep = int(os.environ.get("PLAYLIST_KEEP", "0"))
+    if keep > 0 and folder_id and unique_ids:
+        from playlist_retention import record_creation
+        record_creation(DATA_DIR, folder_id, TODAY, playlist_name, unique_ids)
     pl = am.create_playlist(
         playlist_name, desc, unique_ids, parent_folder_id=folder_id
     )
@@ -1106,6 +1111,7 @@ def main() -> int:
                 "若仍在根目录，可手动拖入（API 无法移动已有列表）。"
             )
     # 若创建时未带上全部 tracks（部分环境忽略 relationships），再 POST 一次
+    have = -1
     if unique_ids:
         try:
             # 仅当创建 body 可能被忽略时补加；重复添加可能导致重复曲目，故先读 tracks 数
@@ -1147,6 +1153,17 @@ def main() -> int:
     man_path.write_text(json.dumps(man, ensure_ascii=False, indent=2), encoding="utf-8")
     log(f"清单: {man_path}")
     log(f"统计: {json.dumps(man['stats'], ensure_ascii=False)}")
+    if keep > 0 and unique_ids:
+        if not folder_id or not pl_id or have != len(unique_ids):
+            log("新歌单或曲目未核实，本次不清理历史歌单")
+        else:
+            from playlist_retention import Retention, StopCleanup
+            try:
+                Retention(am, folder_id, DATA_DIR, PLAYLIST_PREFIX, PLAYLIST_DESCRIPTION,
+                          http_json, log).run(keep, TODAY, pl_id)
+            except Exception as exc:
+                reason = str(exc) if isinstance(exc, StopCleanup) else type(exc).__name__
+                log(f"历史歌单清理暂停（{reason}），本次日推已保存")
     if folder_name:
         log(
             f"请在「音乐」App → 资料库 → 播放列表 → 文件夹「{folder_name}」中查看"
