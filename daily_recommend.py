@@ -13,6 +13,7 @@ import math
 import os
 import re
 import socket
+import ssl
 import subprocess
 from email.utils import parsedate_to_datetime
 import sys
@@ -147,6 +148,37 @@ class TransportError(RuntimeError):
         self.ambiguous = ambiguous
 
 
+class TransientReadError(TransportError):
+    """Only safe, read-only operations may be retried."""
+
+
+_TRANSIENT_HTTP = {408, 500, 502, 503, 504}
+
+
+def _network_reason(exc):
+    # Exception text can contain request URLs, response fragments or credentials.
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if not isinstance(reason, BaseException):
+        reason = exc
+    number = getattr(reason, "errno", None)
+    detail = type(reason).__name__
+    if isinstance(number, int):
+        detail += f" errno={number}"
+    retryable = not isinstance(reason, (ssl.SSLCertVerificationError, ValueError))
+    return detail, retryable
+
+
+def _retry_read(label, read):
+    for delay in (2, 5, 12, None):
+        try:
+            return read()
+        except TransientReadError as exc:
+            if delay is None or exc.ambiguous:
+                raise
+            log(f"{label}读取失败（{exc}），{delay} 秒后重试")
+            time.sleep(delay)
+
+
 class APIError(RuntimeError):
     def __init__(self, message: str, status: int):
         super().__init__(message)
@@ -205,7 +237,9 @@ def http_json(
     except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError, UnicodeError) as e:
         reason = "请求超时" if isinstance(e, (TimeoutError, socket.timeout)) else "网络连接失败或响应无效"
         suffix = "；写入结果未知，请先核对服务端状态，勿自动重试" if may_write else "；请检查服务地址和网络后重试"
-        raise TransportError(reason + suffix, ambiguous=may_write) from None
+        detail, retryable = _network_reason(e)
+        error = TransientReadError if retryable and not may_write else TransportError
+        raise error(f"{reason}（{detail}）" + suffix, ambiguous=may_write) from None
 
 
 def apple_page_path(next_url: str, base: str = "https://api.music.apple.com") -> str:
@@ -282,6 +316,10 @@ def _unexpired_jwt(payload: dict[str, Any]) -> bool:
 
 
 def _apple_web_text(url: str) -> str:
+    return _retry_read("Apple Music 网页", lambda: _apple_web_once(url))
+
+
+def _apple_web_once(url: str) -> str:
     # Public pages redirect /cn to /cn/new. Follow at most three same-origin
     # redirects manually, leaving the authenticated API opener redirect-free.
     try:
@@ -299,12 +337,15 @@ def _apple_web_text(url: str) -> str:
                 location = e.headers.get("Location") if e.headers else None
                 e.close()
                 if e.code not in (301, 302, 303, 307, 308) or not location:
-                    raise TransportError("无法抓取 Apple Music 网页资源，请检查网络后重试。") from None
+                    error = TransientReadError if e.code in _TRANSIENT_HTTP or e.code == 429 else TransportError
+                    raise error(f"无法抓取 Apple Music 网页资源（HTTP {e.code}）") from None
                 if attempt == 3:
                     raise TransportError("Apple Music 网页重定向次数超过上限，请稍后重试。") from None
                 url = urllib.parse.urljoin(url, location)
-    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError):
-        raise TransportError("无法抓取 Apple Music 网页资源，请检查网络后重试。") from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
+        detail, retryable = _network_reason(e)
+        error = TransientReadError if retryable else TransportError
+        raise error(f"无法抓取 Apple Music 网页资源（{detail}）") from None
 
 
 def fetch_web_developer_token() -> str:
@@ -328,10 +369,13 @@ def fetch_web_developer_token() -> str:
     if not urls:
         raise AppleAuthenticationError("Apple Music 网页未找到 JS 资源，页面结构可能已变化；可配置 DEVELOPER_TOKEN。")
     fetched = False
+    last_transient = None
     for url in urls[:12]:
         try:
             js = _apple_web_text(url)
-        except TransportError:
+        except TransportError as exc:
+            if isinstance(exc, TransientReadError):
+                last_transient = exc
             continue
         fetched = True
         for token in re.findall(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", js):
@@ -339,6 +383,8 @@ def fetch_web_developer_token() -> str:
             if payload.get("iss") == "AMPWebPlay" and _unexpired_jwt(payload):
                 log("已获取有效的 Apple developer token")
                 return token
+    if last_transient is not None:
+        raise last_transient
     if not fetched:
         raise TransportError("Apple Music JS 资源抓取失败，请检查网络后重试。")
     raise AppleAuthenticationError("Apple Music JS 中没有有效的 developer token（可能已过期），请稍后重试或配置 DEVELOPER_TOKEN。")
@@ -403,16 +449,25 @@ class AppleMusicClient:
         method = method.upper()
         last_code = 0
         last_data: Any = {}
-        for attempt in range(self.max_429_retries + 1):
+
+        def send():
             self._pace()
-            code, data = http_json(
-                self.base + path,
-                method=method,
-                headers=self._headers(),
-                body=body,
-                timeout=timeout,
-            )
+            result = http_json(self.base + path, method=method, headers=self._headers(),
+                               body=body, timeout=timeout)
             self._last_request_at = time.time()
+            return result
+
+        def read():
+            status, response = send()
+            if status in _TRANSIENT_HTTP:
+                raise TransientReadError(f"Apple API HTTP {status}")
+            return status, response
+
+        for attempt in range(self.max_429_retries + 1):
+            if method in ("GET", "HEAD"):
+                code, data = _retry_read("Apple API", read)
+            else:
+                code, data = send()
             if code in (401, 403):
                 if (method in ("GET", "HEAD") and not self._configured_developer_token
                         and not self._developer_refresh_attempted):
@@ -983,6 +1038,71 @@ def match_catalog(
     }
 
 
+def _daily_apple_client():
+    # Keep the daily lock and the original recommendations. No writes have
+    # been attempted here. A later failure must never restart the whole job.
+    user_token = get_music_user_token()
+    for delay in (180, 600, None):
+        try:
+            am = AppleMusicClient(fetch_web_developer_token(), user_token, STOREFRONT)
+            return am, am.storefront_info()
+        except TransientReadError as exc:
+            if delay is None or exc.ambiguous:
+                raise
+            log(f"Apple Music 初始化失败（{exc}），{delay // 60} 分钟后补试")
+            time.sleep(delay)
+            if date.today().isoformat() != TODAY:
+                raise TransportError("已跨日，停止补试。") from None
+
+
+def _create_daily_playlist(am, name, desc, ids, folder_id):
+    started = time.time()
+    try:
+        return am.create_playlist(name, desc, ids, parent_folder_id=folder_id), False
+    except (TransportError, APIError) as exc:
+        if isinstance(exc, APIError) and exc.status not in _TRANSIENT_HTTP:
+            raise
+        if not folder_id or not ids or not SKIP_IF_EXISTS:
+            raise
+        log(f"创建结果待确认（{exc}），仅读回文件夹及曲目，不重发写入")
+
+    from playlist_retention import Retention, StopCleanup
+    try:
+        check = Retention(am, folder_id, DATA_DIR, PLAYLIST_PREFIX, PLAYLIST_DESCRIPTION, http_json, log)
+        return _verify_created(check, name, desc, ids, started), True
+    except StopCleanup as exc:
+        raise TransportError(f"无法确认新歌单（{exc}），请核对资料库。", ambiguous=True) from None
+
+
+def _verify_created(check, name, desc, ids, started):
+    from playlist_retention import StopCleanup
+
+    for delay in (2, 5, 12):
+        time.sleep(delay)
+        matches = [(pid, attrs) for pid, attrs in check.children().items()
+                   if attrs.get("name") == name]
+        if not matches:
+            continue
+        if len(matches) != 1:
+            break
+        pid, attrs = matches[0]
+        if (attrs.get("description") or {}).get("standard") != desc:
+            break
+        try:
+            added = datetime.fromisoformat(attrs["dateAdded"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            break
+        if not -5 <= added - started <= 120:
+            break
+        try:
+            check.tracks(pid, ids)
+        except StopCleanup:
+            continue
+        log("已读回新歌单，文件夹、创建时间、描述和曲目顺序均吻合")
+        return {"id": pid, "attributes": attrs}
+    raise TransportError("无法确认新歌单，已停止写入，请核对资料库。", ambiguous=True)
+
+
 def main() -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -1005,11 +1125,7 @@ def main() -> int:
         log("今日无推荐，结束")
         return 1
 
-    user_token = get_music_user_token()
-    dev_token = fetch_web_developer_token()
-    am = AppleMusicClient(dev_token, user_token, STOREFRONT)
-
-    sf = am.storefront_info()
+    am, sf = _daily_apple_client()
     sf_id = (sf.get("data") or [{}])[0].get("id")
     log(f"Apple Music storefront: {sf_id}")
 
@@ -1090,12 +1206,10 @@ def main() -> int:
     if keep > 0 and folder_id and unique_ids:
         from playlist_retention import record_creation
         record_creation(DATA_DIR, folder_id, TODAY, playlist_name, unique_ids)
-    pl = am.create_playlist(
-        playlist_name, desc, unique_ids, parent_folder_id=folder_id
-    )
+    pl, verified = _create_daily_playlist(am, playlist_name, desc, unique_ids, folder_id)
     pl_id = pl.get("id")
     log(f"已创建: id={pl_id} name={(pl.get('attributes') or {}).get('name')}")
-    if folder_id:
+    if folder_id and not verified:
         in_folder = None
         for wait in (0.5, 1.5, 3.0):
             time.sleep(wait)
@@ -1111,8 +1225,8 @@ def main() -> int:
                 "若仍在根目录，可手动拖入（API 无法移动已有列表）。"
             )
     # 若创建时未带上全部 tracks（部分环境忽略 relationships），再 POST 一次
-    have = -1
-    if unique_ids:
+    have = len(unique_ids) if verified else -1
+    if unique_ids and not verified:
         try:
             # 仅当创建 body 可能被忽略时补加；重复添加可能导致重复曲目，故先读 tracks 数
             code, detail = am.request(

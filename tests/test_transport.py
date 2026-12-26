@@ -289,6 +289,97 @@ class AppleTests(unittest.TestCase):
             self.assertEqual(request.call_count, 3)
 
 
+class DailyRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.sleep = patch.object(dr.time, "sleep").start()
+        self.addCleanup(patch.stopall)
+
+    def test_page_retries_reset_and_503_without_leaking_request(self):
+        url = "https://music.apple.com/cn"
+        errors = [urllib.error.URLError(ConnectionResetError(104, "PRIVATE")),
+                  urllib.error.HTTPError(url, 503, "PRIVATE", {}, None), Response(b"ok")]
+        with patch.object(dr, "_urlopen", side_effect=errors), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(dr._apple_web_text(url), "ok")
+        self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [2, 5])
+        self.assertIn("ConnectionResetError errno=104", out.getvalue())
+        self.assertIn("HTTP 503", out.getvalue())
+        self.assertNotIn("PRIVATE", out.getvalue())
+
+    def test_page_retries_bounded_and_permanent_failures_stop(self):
+        url = "https://music.apple.com/cn"
+        for error, count in [(TimeoutError(), 4), (dr.ssl.SSLCertVerificationError(), 1),
+                             (urllib.error.HTTPError(url, 403, "PRIVATE", {}, None), 1)]:
+            with patch.object(dr, "_urlopen", side_effect=error) as request:
+                with self.assertRaises(dr.TransportError):
+                    dr._apple_web_text(url)
+                self.assertEqual(request.call_count, count)
+
+    def test_api_retries_only_reads(self):
+        client = dr.AppleMusicClient("dev", "user")
+        client._pace = Mock()
+        with patch.object(dr, "_urlopen", side_effect=[TimeoutError(), Response()]) as request:
+            self.assertEqual(client.request("/v1/me/storefront"), (200, {}))
+            self.assertEqual(request.call_count, 2)
+        with patch.object(dr, "http_json", side_effect=[(502, {}), (200, {})]):
+            self.assertEqual(client.request("/v1/me/storefront"), (200, {}))
+        for method in ("POST", "DELETE"):
+            with patch.object(dr, "_urlopen", side_effect=ConnectionResetError()) as request:
+                with self.assertRaises(dr.TransportError) as error:
+                    client.request("/v1/me/library/playlists", method=method)
+                self.assertTrue(error.exception.ambiguous)
+                self.assertEqual(request.call_count, 1)
+
+    def test_daily_waits_only_before_writes(self):
+        offline = dr.TransientReadError("offline")
+        with patch.object(dr, "get_music_user_token", return_value="user"), \
+                patch.object(dr, "fetch_web_developer_token", side_effect=[offline, offline, "dev"]), \
+                patch.object(dr, "AppleMusicClient") as client:
+            dr._daily_apple_client()
+            self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [180, 600])
+            client.return_value.storefront_info.assert_called_once()
+            client.return_value.create_playlist.assert_not_called()
+
+    def test_no_delayed_retry_on_auth_failure_or_next_day(self):
+        with patch.object(dr, "get_music_user_token", return_value="user"), \
+                patch.object(dr, "fetch_web_developer_token", side_effect=dr.AppleAuthenticationError()):
+            with self.assertRaises(dr.AppleAuthenticationError):
+                dr._daily_apple_client()
+            self.sleep.assert_not_called()
+        with patch.object(dr, "get_music_user_token", return_value="user"), patch.object(dr, "TODAY", "yesterday"), \
+                patch.object(dr, "fetch_web_developer_token", side_effect=dr.TransientReadError("offline")) as fetch:
+            with self.assertRaisesRegex(dr.TransportError, "跨日"):
+                dr._daily_apple_client()
+            fetch.assert_called_once()
+
+    def test_lost_write_response_requires_exact_readback(self):
+        attrs = {"name": "today", "description": {"standard": "desc"},
+                 "dateAdded": dr.datetime.now().astimezone().isoformat()}
+        row = {"type": "library-playlists", "id": "p.created", "attributes": attrs}
+        for items, ids, recover in [([row], ["1", "2"], True), ([row], ["2", "1"], False),
+                                    ([], [], False), ([row, dict(row, id="p.second")], [], False)]:
+            def read(path, **kwargs):
+                self.assertNotIn("method", kwargs)
+                if "/children?" in path:
+                    return 200, {"data": items}
+                self.assertIn("/p.created/tracks?", path)
+                return 200, {"data": [{"attributes": {"playParams": {"catalogId": x}}} for x in ids]}
+
+            client = Mock()
+            client.create_playlist.side_effect = dr.TransportError("timeout", ambiguous=True)
+            client.request.side_effect = read
+            with patch.object(dr, "SKIP_IF_EXISTS", True):
+                args = (client, "today", "desc", ["1", "2"], "p.folder")
+                if recover:
+                    playlist, verified = dr._create_daily_playlist(*args)
+                    self.assertTrue(verified)
+                    self.assertEqual(playlist["id"], "p.created")
+                else:
+                    with self.assertRaises(dr.TransportError):
+                        dr._create_daily_playlist(*args)
+            client.create_playlist.assert_called_once()
+            client.add_tracks.assert_not_called()
+
+
 class DailySkipTests(unittest.TestCase):
     def test_existing_folder_playlist_skips_without_apple_writes(self):
         playlist_name = f"{dr.PLAYLIST_PREFIX}-{dr.TODAY}"
